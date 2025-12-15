@@ -1,0 +1,356 @@
+# speakscore_gui.py
+import tkinter as tk
+from tkinter import ttk, messagebox
+import threading
+import tempfile
+import os
+import time
+import queue
+import numpy as np
+import sounddevice as sd
+import wave
+import whisper
+import pyttsx3
+import difflib
+import jiwer
+import librosa
+
+# ---------------- Config ----------------
+MODEL_SIZE = "small"          # "small" recommended for speed/accuracy. Try "medium" if GPU is strong.
+RECORD_SECONDS = 7          # how long to record each attempt (seconds)
+SAMPLE_RATE = 16000
+BLOCK_DURATION = RECORD_SECONDS
+SENTENCES = [
+    "The quick brown fox jumps over the lazy dog.",
+    "Learning a new language takes patience and consistent practice.",
+    "She sells seashells by the seashore, but surely she should sell smoother shells!",
+    "The sun is hot.",
+    "This is my game."
+]
+# ----------------------------------------
+
+# Initialize TTS
+tts = pyttsx3.init()
+tts.setProperty("rate", 150)
+
+# Load Whisper model on a separate thread (so UI starts quickly)
+model_load_q = queue.Queue()
+
+def load_model_async():
+    try:
+        model = whisper.load_model(MODEL_SIZE)
+        model_load_q.put((True, model))
+    except Exception as e:
+        model_load_q.put((False, e))
+
+threading.Thread(target=load_model_async, daemon=True).start()
+
+# Utility functions
+def speak_text(text):
+    try:
+        tts.say(text)
+        tts.runAndWait()
+    except Exception:
+        # non-critical
+        pass
+
+def save_wav_int16(filename, data, samplerate=SAMPLE_RATE):
+    """data: np.ndarray float32 or int16 shape (n,1) or (n,)"""
+    if data.dtype == np.float32 or data.dtype == np.float64:
+        # convert [-1,1] float to int16
+        scaled = (data * 32767).astype(np.int16)
+    elif data.dtype == np.int16:
+        scaled = data
+    else:
+        scaled = data.astype(np.int16)
+    with wave.open(filename, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(samplerate)
+        wf.writeframes(scaled.tobytes())
+
+def transcribe_with_whisper(model, wav_path):
+    # force fp16 False to avoid warnings on CPU; if GPU available whisper will use GPU
+    return model.transcribe(wav_path, fp16=False, language="en")
+
+def compute_word_score(target, recognized):
+    # remove punctuation for word scoring
+    target_clean = ''.join(ch for ch in target.lower() if ch.isalnum() or ch.isspace())
+    recognized_clean = ''.join(ch for ch in recognized.lower() if ch.isalnum() or ch.isspace())
+    # WER
+    error = jiwer.wer(target_clean, recognized_clean)
+    ratio = difflib.SequenceMatcher(None, target_clean, recognized_clean).ratio()
+    # combine
+    score = max(0, int((1 - error) * 100 * ratio))
+    return score, error, ratio
+
+def analyze_punctuation_and_prosody(wav_path, target_text):
+    """
+    Heuristic punctuation scoring:
+    - Detect pauses using librosa.effects.split
+    - Determine pitch trend at end for '?' detection
+    - Determine energy (RMS) for '!' detection
+    Returns punctuation_score (0..100) and detail dict
+    """
+    y, sr = librosa.load(wav_path, sr=SAMPLE_RATE)
+    # speech intervals
+    intervals = librosa.effects.split(y, top_db=30)
+    # compute gaps (pauses) between intervals in seconds
+    gaps = []
+    for i in range(len(intervals)-1):
+        end = intervals[i][1]
+        start_next = intervals[i+1][0]
+        gaps.append((start_next - end) / sr)
+    pause_count = len([g for g in gaps if g > 0.15])  # consider >150ms a pause
+    # prosody: pitch (using librosa.yin) - extract last 0.5s pitch
+    hop_length = 256
+    fmin = librosa.note_to_hz('C2')
+    fmax = librosa.note_to_hz('C7')
+    try:
+        pitches = librosa.yin(y, fmin=fmin, fmax=fmax, sr=sr, frame_length=1024, hop_length=hop_length)
+        # map to last half-second frames
+        frames_per_sec = sr / hop_length
+        last_frames = int(0.5 * frames_per_sec)
+        last_pitches = pitches[-last_frames:] if len(pitches) >= last_frames else pitches
+        median_last_pitch = float(np.nanmedian(np.where(np.isfinite(last_pitches), last_pitches, np.nan)))
+    except Exception:
+        median_last_pitch = None
+
+    # energy / loudness in last 0.5s
+    frame_len = int(0.5 * sr)
+    last_segment = y[-frame_len:] if len(y) >= frame_len else y
+    rms = float(np.sqrt(np.mean(last_segment**2))) if last_segment.size else 0.0
+
+    # expected punctuation
+    expected_commas = target_text.count(",")
+    expected_periods = target_text.count(".")
+    expected_questions = target_text.count("?")
+    expected_exclaims = target_text.count("!")
+
+    # heuristics
+    punct_score = 100
+    details = {}
+
+    # pause expectation for commas/periods (commas -> shorter pause; periods -> longer)
+    expected_pauses = expected_commas + expected_periods
+    if expected_pauses > 0:
+        if pause_count >= expected_pauses:
+            details['pauses'] = (pause_count, "OK")
+            punct_score += 0
+        else:
+            # penalize proportionally
+            deficit = expected_pauses - pause_count
+            penalty = min(50, deficit * 15)
+            punct_score -= penalty
+            details['pauses'] = (pause_count, f"Missing {deficit} pause(s) -> -{penalty}")
+    else:
+        details['pauses'] = (pause_count, "No expected pause")
+
+    # question mark -> expect rising pitch at end
+    if expected_questions > 0:
+        # if median_last_pitch exists, we can attempt to see if final pitch rises relative to median overall
+        try:
+            overall_pitch = np.nanmedian(pitches[np.isfinite(pitches)])
+            if median_last_pitch and overall_pitch and median_last_pitch > overall_pitch * 1.05:
+                details['question_pitch'] = ("rise detected", "OK")
+            else:
+                punct_score -= 20
+                details['question_pitch'] = ("no clear rise", "-20")
+        except Exception:
+            punct_score -= 20
+            details['question_pitch'] = ("analysis failed", "-20")
+    else:
+        details['question_pitch'] = ("none expected", "")
+
+    # exclamation -> expect higher energy in final segment
+    if expected_exclaims > 0:
+        # compare last rms to overall rms
+        overall_rms = float(np.sqrt(np.mean(y**2))) if y.size else 0.0
+        if overall_rms and rms > overall_rms * 1.15:
+            details['exclaim_energy'] = ("higher energy", "OK")
+        else:
+            punct_score -= 15
+            details['exclaim_energy'] = ("not emphasized", "-15")
+    else:
+        details['exclaim_energy'] = ("none expected", "")
+
+    punct_score = int(max(0, min(100, punct_score)))
+    return punct_score, details
+
+# ---------------- GUI ----------------
+# ---------------- GUI (Enhanced) ----------------
+class SpeakScoreApp:
+    def __init__(self, root):
+        self.root = root
+        root.title("🎙️ SpeakScore – Pronunciation Coach")
+        root.geometry("800x500")
+        root.resizable(False, False)
+
+        # UI frames
+        self.top_frame = ttk.Frame(root, padding=10)
+        self.top_frame.pack(fill=tk.X)
+        self.middle_frame = ttk.Frame(root, padding=10)
+        self.middle_frame.pack(fill=tk.BOTH, expand=True)
+        self.bottom_frame = ttk.Frame(root, padding=10)
+        self.bottom_frame.pack(fill=tk.X)
+
+        # Title
+        ttk.Label(self.top_frame, text="🎙️ SpeakScore", font=("Segoe UI", 20, "bold")).pack(side=tk.LEFT)
+        self.status_label = ttk.Label(self.top_frame, text="Loading model...", font=("Segoe UI", 10))
+        self.status_label.pack(side=tk.RIGHT)
+
+        # Target text
+        ttk.Label(self.middle_frame, text="Speak this sentence:", font=("Segoe UI", 12)).pack(anchor=tk.W)
+        self.target_var = tk.StringVar(value=SENTENCES[0])
+        self.target_display = tk.Label(
+            self.middle_frame, textvariable=self.target_var,
+            font=("Segoe UI", 14), wraplength=760, bg="white", relief=tk.SUNKEN, anchor="w", padx=5, pady=5
+        )
+        self.target_display.pack(fill=tk.X, pady=6)
+
+        # Score panel
+        self.score_frame = ttk.Frame(self.middle_frame)
+        self.score_frame.pack(fill=tk.X, pady=8)
+        self.pron_label = ttk.Label(self.score_frame, text="Pronunciation: --", font=("Segoe UI", 12))
+        self.pron_label.grid(row=0, column=0, padx=8, sticky=tk.W)
+        self.punct_label = ttk.Label(self.score_frame, text="Punctuation: --", font=("Segoe UI", 12))
+        self.punct_label.grid(row=0, column=1, padx=8, sticky=tk.W)
+        self.fluency_label = ttk.Label(self.score_frame, text="Fluency: --", font=("Segoe UI", 12))
+        self.fluency_label.grid(row=0, column=2, padx=8, sticky=tk.W)
+        self.overall_label = ttk.Label(self.score_frame, text="Overall: --", font=("Segoe UI", 14, "bold"))
+        self.overall_label.grid(row=1, column=0, columnspan=3, pady=6)
+
+        # Controls
+        self.controls = ttk.Frame(self.bottom_frame)
+        self.controls.pack()
+        self.record_btn = ttk.Button(self.controls, text="🎧 Start Recording", command=self.start_recording)
+        self.record_btn.grid(row=0, column=0, padx=6)
+        self.try_btn = ttk.Button(self.controls, text="🔁 Try Again", command=self.try_again, state=tk.DISABLED)
+        self.try_btn.grid(row=0, column=1, padx=6)
+        self.next_btn = ttk.Button(self.controls, text="➕ Next Sentence", command=self.next_sentence)
+        self.next_btn.grid(row=0, column=2, padx=6)
+        self.quit_btn = ttk.Button(self.controls, text="⛔ Quit", command=root.quit)
+        self.quit_btn.grid(row=0, column=3, padx=6)
+
+        # Transcript / debug
+        ttk.Label(self.middle_frame, text="Transcript / Debug:", font=("Segoe UI", 10)).pack(anchor=tk.W, pady=(10, 0))
+        self.transcript_box = tk.Text(self.middle_frame, height=6, wrap=tk.WORD)
+        self.transcript_box.pack(fill=tk.BOTH, expand=True, pady=(4,0))
+
+        # model holder
+        self.model = None
+        self.load_model_poll()
+
+        # state
+        self.current_index = 0
+        self.last_audio_path = None
+
+    # ---------------- Methods ----------------
+    def load_model_poll(self):
+        if not model_load_q.empty():
+            ok, payload = model_load_q.get()
+            if ok:
+                self.model = payload
+                self.status_label.config(text=f"Model loaded: {MODEL_SIZE}")
+                threading.Thread(target=speak_text, args=("Model loaded. Click Start Recording to begin.",), daemon=True).start()
+            else:
+                self.status_label.config(text="Model load failed")
+                messagebox.showerror("Error", f"Failed to load Whisper model: {payload}")
+        else:
+            self.root.after(200, self.load_model_poll)
+
+    def append_transcript(self, text):
+        self.transcript_box.insert(tk.END, text + "\n")
+        self.transcript_box.see(tk.END)
+
+    def start_recording(self):
+        if not self.model:
+            messagebox.showwarning("Model not ready", "Please wait until the model finishes loading.")
+            return
+        self.record_btn.config(state=tk.DISABLED)
+        self.try_btn.config(state=tk.DISABLED)
+        self.next_btn.config(state=tk.DISABLED)
+        self.append_transcript("🎤 Recording...")
+        threading.Thread(target=speak_text, args=(f"Please say: {self.target_var.get()}",), daemon=True).start()
+        threading.Thread(target=self.record_and_process, daemon=True).start()
+
+    def record_and_process(self):
+        try:
+            frames = int(SAMPLE_RATE * RECORD_SECONDS)
+            recording = sd.rec(frames, samplerate=SAMPLE_RATE, channels=1, dtype='int16')
+            sd.wait()
+            fd, path = tempfile.mkstemp(suffix=".wav")
+            os.close(fd)
+            save_wav_int16(path, recording.flatten(), SAMPLE_RATE)
+            self.last_audio_path = path
+            self.append_transcript("✅ Recording saved.")
+            self.append_transcript("🔎 Transcribing...")
+            result = transcribe_with_whisper(self.model, path)
+            recognized = result.get("text", "").strip()
+            self.append_transcript(f"🗣 Recognized: {recognized}")
+
+            pron_score, wer_val, ratio = compute_word_score(self.target_var.get(), recognized)
+            target_words = len([w for w in self.target_var.get().split() if w.strip()])
+            spoken_words = len([w for w in recognized.split() if w.strip()])
+            words_ratio = min(1.0, spoken_words / max(1, target_words))
+
+            y, sr = librosa.load(path, sr=SAMPLE_RATE)
+            intervals = librosa.effects.split(y, top_db=30)
+            speech_dur = sum((e - s) for s, e in intervals) / sr
+            expected_dur = max(0.6, target_words * 0.35)
+            dur_ratio = min(1.0, speech_dur / expected_dur) if expected_dur > 0 else 1.0
+            fluency_score = int(100 * (0.6 * words_ratio + 0.4 * dur_ratio))
+
+            punct_score, punct_details = analyze_punctuation_and_prosody(path, self.target_var.get())
+            overall = int((pron_score * 0.55) + (fluency_score * 0.2) + (punct_score * 0.25))
+
+            # Update UI
+            self.pron_label.config(text=f"Pronunciation: {pron_score}/100")
+            self.punct_label.config(text=f"Punctuation: {punct_score}/100")
+            self.fluency_label.config(text=f"Fluency: {fluency_score}/100")
+            self.overall_label.config(text=f"Overall: {overall}/100")
+
+            # Show debug info
+            self.append_transcript(f"➤ WER: {wer_val:.3f}, similarity_ratio: {ratio:.2f}")
+            self.append_transcript(f"➤ Speech duration: {speech_dur:.2f}s (expected {expected_dur:.2f}s)")
+            for k, v in punct_details.items():
+                self.append_transcript(f"➤ {k}: {v}")
+
+            if overall > 85:
+                feedback = f"Excellent. Your score is {overall} percent. Great job!"
+            elif overall > 65:
+                feedback = f"Good. Your score is {overall} percent. A little more practice and you'll be perfect."
+            else:
+                feedback = f"Needs improvement. Your score is {overall} percent. Try again, focus on pronunciation and punctuation."
+            threading.Thread(target=speak_text, args=(feedback,), daemon=True).start()
+
+            self.record_btn.config(state=tk.NORMAL)
+            self.try_btn.config(state=tk.NORMAL)
+            self.next_btn.config(state=tk.NORMAL)
+        except Exception as e:
+            self.append_transcript(f"Error: {e}")
+            messagebox.showerror("Error", str(e))
+            self.record_btn.config(state=tk.NORMAL)
+            self.try_btn.config(state=tk.DISABLED)
+            self.next_btn.config(state=tk.NORMAL)
+
+    def try_again(self):
+        self.transcript_box.delete("1.0", tk.END)
+        self.pron_label.config(text="Pronunciation: --")
+        self.punct_label.config(text="Punctuation: --")
+        self.fluency_label.config(text="Fluency: --")
+        self.overall_label.config(text="Overall: --")
+        self.record_btn.config(state=tk.NORMAL)
+        self.try_btn.config(state=tk.DISABLED)
+
+    def next_sentence(self):
+        self.current_index = (self.current_index + 1) % len(SENTENCES)
+        self.target_var.set(SENTENCES[self.current_index])
+        self.try_again()
+        threading.Thread(target=speak_text, args=(f"Next sentence: {self.target_var.get()}",), daemon=True).start()
+
+# Entry point
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = SpeakScoreApp(root)
+    root.mainloop()
